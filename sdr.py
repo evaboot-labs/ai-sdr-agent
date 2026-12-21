@@ -25,6 +25,9 @@ SCORES = range(1, 6)      # fit: 5 = exactly the ICP, 3 = worth a try, 1-2 = do 
 CLICHES = ["hope this finds you", "i hope you're well", "just checking in", "quick question", "touch base",
            "circle back", "synergy", "game-changer", "revolutionize", "i came across your profile",
            "just following up", "bumping this", "floating this", "any thoughts on my last email"]
+# Words ignored when a hook is matched against the lead's facts: too common to prove the hook is grounded.
+STOPWORDS = {"your", "their", "with", "from", "that", "this", "just", "recently", "role", "company", "team"}
+HOOK_MATCH = 0.4  # share of a hook's content words that must appear in the lead's facts (prose adds filler)
 SEND_STATUSES = {"safe"}  # only verified emails are pushed; "riskier" can bounce
 LINK_DOMAINS = {"linktr.ee", "bit.ly", "beacons.ai", "lnk.bio", "linkin.bio", "carrd.co", "about.me"}
 LINK = re.compile(r"https?://|www\.|\b[a-z0-9-]+\.(com|io|ai|co|net|org|app|dev|ee)\b", re.I)
@@ -86,6 +89,63 @@ def words(text):
     return len(text.split())
 
 
+def normal(text):
+    """Lower case, straighten curly quotes, drop punctuation, collapse spaces: so two texts compare fairly."""
+    text = text.lower().replace("\u2019", "'").replace("\u201c", '"').replace("\u201d", '"')
+    return " ".join(re.sub(r"[^a-z0-9%. ]", " ", text).split())
+
+
+HOOK_TEXT = ("title", "company", "industry", "employee_range", "headline", "summary", "company_description")
+HOOK_NUMS = ("employees", "company_growth_1y_pct", "sales_team", "months_in_role")
+
+
+def hook_problem(hook, lead):
+    """Empty when the hook is grounded in the lead's facts; otherwise the reason it is not.
+    A new lead invents a hook ("congrats on the Series B") that no fact supports; this catches it."""
+    text = normal(" ".join(str(lead.get(k) or "") for k in HOOK_TEXT))
+    if lead.get("new_in_role"):  # a true flag grounds the usual ways of saying it
+        text += " new role new position just started recently joined"
+    fact_words = {w.strip(".") for w in text.split()}  # whole normalized tokens, trailing "." dropped
+    nums = {round(n) for n in (lead.get(k) for k in HOOK_NUMS) if n is not None}
+    hook = normal(re.sub(r"(?<=\d),(?=\d{3})", "", hook))  # 1,200 -> 1200 before normal turns the comma to a space
+    for n in re.findall(r"\d+(?:\.\d+)?", hook):
+        if round(float(n)) not in nums and n not in fact_words:  # whole token, not a substring of a bigger number
+            return f"hook says {n}, which is not in the lead's facts"
+    content = [w for w in (t.strip(".") for t in hook.split())
+               if len(w) >= 4 and not w.replace(".", "").isdigit() and w not in STOPWORDS]
+    if content and sum(w in fact_words for w in content) / len(content) < HOOK_MATCH:
+        return "hook doesn't come from the lead's facts"
+    return ""
+
+
+def email_problems(first_name, subject, body, followup):
+    """The per-email rules shared by `check` and `push`, so a row edited in the sheet is held to the same bar."""
+    out = []
+    if not subject or len(subject) > SUBJECT_MAX:
+        out.append(f"subject empty or over {SUBJECT_MAX} characters")
+    elif subject != subject.lower():
+        out.append("write the subject in lower case")
+    if not BODY_WORDS[0] <= words(body) <= BODY_WORDS[1]:
+        out.append(f"email is {words(body)} words, keep it between {BODY_WORDS[0]} and {BODY_WORDS[1]}")
+    if not FOLLOWUP_WORDS[0] <= words(followup) <= FOLLOWUP_WORDS[1]:
+        out.append(f"follow-up is {words(followup)} words, keep it between "
+                   f"{FOLLOWUP_WORDS[0]} and {FOLLOWUP_WORDS[1]}")
+    for label, text in (("email", body), ("follow-up", followup)):
+        if LINK.search(text):
+            out.append(f"a link or a domain in the {label} hurts deliverability")
+        plain = text.lower().replace("\u2019", "'")
+        for c in CLICHES:
+            if c in plain:
+                out.append(f'template phrase "{c}" in the {label}')
+    first = re.split(r"[\s-]", first_name.strip())[0].lower()  # "Cristian-Daniel" -> "cristian"
+    if not first or not re.match(rf"hi {re.escape(first)}\b", body.lower()):
+        out.append("open the email with the first name")
+    long_sentences = [x.strip() for x in re.split(r"[.?!\n]", body) if words(x) >= 8]
+    if any(x.lower() in followup.lower() for x in long_sentences):
+        out.append("the follow-up repeats a sentence of the email, add something new")
+    return out
+
+
 def check(facts_path, sdr_path):
     """Every lead gets a decision with a reason. A fit (3 or more) gets a hook, an email and a follow-up."""
     leads = {f["id"]: f for f in json.load(open(facts_path))}
@@ -109,28 +169,12 @@ def check(facts_path, sdr_path):
         subject, body, follow = e.get("subject", ""), e.get("body", ""), e.get("followup", "")
         if not e.get("hook"):
             problems.append(f"{who}: no hook named")
-        if not subject or len(subject) > SUBJECT_MAX:
-            problems.append(f"{who}: subject empty or over {SUBJECT_MAX} characters")
-        elif subject != subject.lower():
-            problems.append(f"{who}: write the subject in lower case")
-        if not BODY_WORDS[0] <= words(body) <= BODY_WORDS[1]:
-            problems.append(f"{who}: email is {words(body)} words, keep it between {BODY_WORDS[0]} and {BODY_WORDS[1]}")
-        if not FOLLOWUP_WORDS[0] <= words(follow) <= FOLLOWUP_WORDS[1]:
-            problems.append(f"{who}: follow-up is {words(follow)} words, keep it between "
-                            f"{FOLLOWUP_WORDS[0]} and {FOLLOWUP_WORDS[1]}")
-        for label, text in (("email", body), ("follow-up", follow)):
-            if LINK.search(text):
-                problems.append(f"{who}: a link or a domain in the {label} hurts deliverability")
-            plain = text.lower().replace("\u2019", "'")
-            for c in CLICHES:
-                if c in plain:
-                    problems.append(f'{who}: template phrase "{c}" in the {label}')
-        first = re.split(r"[\s-]", lead["first_name"].strip())[0].lower()  # "Cristian-Daniel" -> "cristian"
-        if not first or not re.match(rf"hi {re.escape(first)}\b", body.lower()):
-            problems.append(f"{who}: open the email with the first name")
-        long_sentences = [x.strip() for x in re.split(r"[.?!\n]", body) if words(x) >= 8]
-        if any(x.lower() in follow.lower() for x in long_sentences):
-            problems.append(f"{who}: the follow-up repeats a sentence of the email, add something new")
+        else:
+            bad = hook_problem(e["hook"], lead)
+            if bad:
+                problems.append(f"{who}: {bad}")
+        for bad in email_problems(lead["first_name"], subject, body, follow):
+            problems.append(f"{who}: {bad}")
         opening = " ".join(body.split(".")[0].split()[2:7]).lower()
         openings[opening] = openings.get(opening, 0) + 1
     written = sum(1 for e in entries if e.get("score", 0) >= 3 and e.get("body"))
@@ -218,6 +262,15 @@ def push(queue_path, campaign, send):
     for r in rows:
         if r not in ready:
             print(f"skip {r['Name']}: {r.get('Email check') or 'email status ' + (r['Email status'] or 'missing')}")
+    # A row can be hand-edited in the sheet after check, so hold each one to the same email rules again.
+    checked = []
+    for r in ready:
+        bad = email_problems(r["Name"], r["Subject"], r["Email 1"], r["Follow-up"])
+        if bad:
+            print(f"skip {r['Name']}: {bad[0]}")
+        else:
+            checked.append(r)
+    ready = checked
     added = 0
     already = set()
     if send:  # people loaded by an earlier run of this push
